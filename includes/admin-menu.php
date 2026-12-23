@@ -10,10 +10,12 @@ if ( ! defined( 'ABSPATH' ) ) {
 add_action( 'admin_menu', 'gu_git_updater_create_menu' );
 add_action( 'admin_init', 'gu_git_updater_register_settings' );
 add_action( 'admin_init', 'gu_git_updater_handle_cache_flush' );
+add_action( 'update_option_gu_github_api_token', 'gu_git_updater_clear_cache', 10, 0 );
+add_action( 'add_option_gu_github_api_token', 'gu_git_updater_clear_cache', 10, 0 );
+add_action( 'update_option_gu_allowed_orgs', 'gu_git_updater_clear_cache', 10, 0 );
+add_action( 'add_option_gu_allowed_orgs', 'gu_git_updater_clear_cache', 10, 0 );
 
-/**
- * ADMIN SETTINGS: Injects custom settings menu entry directly under Settings.
- */
+/** Register the updater settings page for users who can manage options. */
 function gu_git_updater_create_menu() {
     add_options_page(
         'GitHub Updater Settings',     
@@ -24,9 +26,7 @@ function gu_git_updater_create_menu() {
     );
 }
 
-/**
- * ADMIN SETTINGS: Registers fields inside the option database.
- */
+/** Register the token and owner allowlist with the WordPress Settings API. */
 function gu_git_updater_register_settings() {
     register_setting( 'gu-git-updater-group', 'gu_github_api_token', [
         'type'              => 'string',
@@ -42,7 +42,10 @@ function gu_git_updater_register_settings() {
 }
 
 /**
- * SANITIZER: Ensures the saved organizations array contains only clean text.
+ * Sanitize submitted owner names before storing the allowlist.
+ *
+ * @param mixed $input Submitted settings value.
+ * @return array Sanitized owner names, or an empty array for invalid input.
  */
 function gu_sanitize_orgs_array( $input ) {
     if ( ! is_array( $input ) ) {
@@ -51,36 +54,32 @@ function gu_sanitize_orgs_array( $input ) {
     return array_map( 'sanitize_text_field', $input );
 }
 
-/**
- * CACHE MECHANISM: Listens for manual request inputs to flush transients.
- */
+/** Invalidate GitHub metadata and WordPress's update transient after changes. */
+function gu_git_updater_clear_cache() {
+    foreach ( gu_get_github_supported_plugins() as $slug => $info ) {
+        delete_transient( gu_release_cache_key( $slug, $info ) );
+        delete_transient( 'gu_gh_release_' . md5( $slug ) );
+    }
+    delete_site_transient( 'update_plugins' );
+}
+
+/** Authorize a manual cache refresh and return to the settings page. */
 function gu_git_updater_handle_cache_flush() {
     if ( ! isset( $_GET['page'] ) || 'git-updater-settings' !== $_GET['page'] ) {
         return;
     }
-
     if ( isset( $_GET['action'] ) && 'flush_cache' === $_GET['action'] ) {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            wp_die( esc_html__( 'You are not allowed to clear the update cache.' ) );
+        }
         check_admin_referer( 'gu_flush_cache_action', 'gu_nonce' );
 
-        $github_plugins = gu_get_github_supported_plugins();
-
-        if ( ! empty( $github_plugins ) ) {
-            foreach ( $github_plugins as $slug => $info ) {
-                $transient_key = 'gu_gh_release_' . md5( $slug );
-                delete_transient( $transient_key );
-            }
-        }
-
-        delete_site_transient( 'update_plugins' );
-        error_log( 'Git Updater Debug: Manual cache flush requested.' );
-
+        gu_git_updater_clear_cache();
         wp_safe_redirect( add_query_arg( array( 'page' => 'git-updater-settings', 'cache_flushed' => '1' ), admin_url( 'options-general.php' ) ) );
         exit;
     }
 }
-/**
- * ADMIN SETTINGS: Handles UI presentation layout templates maps.
- */
+/** Render updater settings, discovered owners and cached plugin status. */
 function gu_git_updater_settings_page() {
     if ( ! current_user_can( 'manage_options' ) ) {
         return;
@@ -109,7 +108,7 @@ function gu_git_updater_settings_page() {
 
         <?php if ( isset( $_GET['cache_flushed'] ) && '1' === $_GET['cache_flushed'] ) : ?>
             <div class="notice notice-success is-dismissible">
-                <p>GitHub update cache cleared and refreshed successfully!</p>
+                <p>GitHub update cache cleared. WordPress will check for updates again.</p>
             </div>
         <?php endif; ?>
 
@@ -168,6 +167,18 @@ function gu_git_updater_settings_page() {
                         $repo_meta = gu_parse_github_url( $data['uri'] );
                         $owner = $repo_meta ? strtolower( $repo_meta['org_name'] ) : '';
                         $is_allowed = in_array( $owner, array_map( 'strtolower', $saved_orgs ), true );
+                        $cached = get_transient( gu_release_cache_key( $slug, $data ) );
+                        $error = null;
+                        if ( ! $repo_meta || ! in_array( $data['source_type'], array( 'tags', 'release' ), true ) ) {
+                            $error = 'Invalid GitHub repository or update source.';
+                        } elseif ( $is_allowed && is_wp_error( $cached ) ) {
+                            $error = $cached->get_error_message();
+                        } elseif ( $is_allowed && false !== $cached ) {
+                            $package = gu_get_package_url( $slug, $data, $cached );
+                            if ( is_wp_error( $package ) ) {
+                                $error = $package->get_error_message();
+                            }
+                        }
                         ?>
                         <tr>
                             <td><strong><?php echo esc_html( $data['name'] ); ?></strong></td>
@@ -175,7 +186,9 @@ function gu_git_updater_settings_page() {
                             <td><mark style="background:#e4e4e4; padding:2px 6px; border-radius:3px; font-size:11px;"><?php echo esc_html( strtoupper( $data['source_type'] ) ); ?></mark></td>
                             <td><?php echo ! empty( $data['subdirectory'] ) ? '<code>' . esc_html( $data['subdirectory'] ) . '</code>' : '<em>(Root)</em>'; ?></td>
                             <td>
-                                <?php if ( $is_allowed ) : ?>
+                                <?php if ( $error ) : ?>
+                                    <span style="color: #b32d2e;"><?php echo esc_html( $error ); ?></span>
+                                <?php elseif ( $is_allowed ) : ?>
                                     <span style="color: #46b450; font-weight: bold;">Active</span>
                                 <?php else : ?>
                                     <span style="color: #999;">Ignored</span>

@@ -2,72 +2,58 @@ name: Generate Production Release
 
 on:
   push:
-    branches:
-      - main # Triggers automatically on every commit or merge to the main branch
+    tags:
+      - 'v*'
 
 jobs:
   build_release:
     name: Build and Publish Release Assets
     runs-on: ubuntu-latest
     permissions:
-      contents: write # Required to allow the workflow to create releases, tags, and upload assets
+      contents: write
 
     steps:
       - name: Checkout Repository Code
-        uses: actions/checkout@v4.2.2 # Updated to the latest v4 version
+        uses: actions/checkout@v4.2.2
 
-      - name: Extract Version Number
-        id: get_version
+      - name: Validate Version
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          # Read version from VERSION file and strip whitespace/newlines safely
-          VERSION=$(cat VERSION | xargs)
+          VERSION=$(sed -n 's/^[[:space:]]*\*[[:space:]]*Version:[[:space:]]*//p' wp-git-updater.php | sed 's/[[:space:]]*$//')
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)*([-._]?[a-zA-Z][a-zA-Z0-9._-]*)?$' \
+            || [ "$TAG" != "v$VERSION" ]; then
+            echo "The tag must match the supported version in the plugin header." >&2
+            exit 1
+          fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Extracted version from file: $VERSION"
+          if printf '%s' "$VERSION" | grep -q '[[:alpha:]]'; then
+            echo "PRERELEASE=true" >> "$GITHUB_ENV"
+          else
+            echo "PRERELEASE=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run Regression Tests
+        run: php tests/run.php
 
       - name: Build Production ZIP Package
         run: |
-          # Establish the plugin folder layout name matching WordPress expectations
-          PLUGIN_SLUG="wp-git-updater"
-          
-          # Create a temporary deployment directory structure
-          mkdir -p build/$PLUGIN_SLUG
-          
-          # Copy all active files to the production container root maps
-          rsync -RCr --exclude 'build' . build/$PLUGIN_SLUG/
-          
-          # Change tracking location to the build target directory
+          mkdir -p build/wp-git-updater
+          cp wp-git-updater.php README.md LICENSE build/wp-git-updater/
+          cp -R includes build/wp-git-updater/
           cd build
-          
-          # Compile clean zip excluding development noise and config maps
-          zip -r ../$PLUGIN_SLUG.zip $PLUGIN_SLUG \
-            -x "*.git*" \
-            -x "*.github*" \
-            -x "*tests*" \
-            -x "*pyproject.toml*" \
-            -x "*.pre-commit-config.yaml*" \
-            -x "*node_modules*" \
-            -x "*.editorconfig*" \
-            -x "*.distignore*"
-            
-          cd ..
-          echo "Production ZIP compiled successfully: $PLUGIN_SLUG.zip"
+          zip -r ../wp-git-updater.zip wp-git-updater
 
       - name: Create GitHub Release and Upload Assets
-        uses: softprops/action-gh-release@v2 # Modern stable release with API architecture patches
+        uses: softprops/action-gh-release@v2
         with:
-          # Dynamically create the tag (e.g., v1.1.4) based on the VERSION file
-          tag_name: v${{ env.VERSION }}
+          tag_name: ${{ github.ref_name }}
           name: Release ${{ env.VERSION }}
           body: |
-            ## Production Release ${{ env.VERSION }}
-            
-            This is an automated production build for version ${{ env.VERSION }}, generated from the latest commit on `main`.
-            
-            ### Installation Note
-            Download the pre-compiled **`wp-git-updater.zip`** asset below for a clean installation without developmental files.
+            Automated production build for version ${{ env.VERSION }}.
+            Download `wp-git-updater.zip` to install the plugin.
           draft: false
-          prerelease: false
-          files: |
-            wp-git-updater.zip
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # Native token supplied automatically by GitHub
+          prerelease: ${{ env.PRERELEASE }}
+          overwrite_files: false
+          fail_on_unmatched_files: true
+          files: wp-git-updater.zip

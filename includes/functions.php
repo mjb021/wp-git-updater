@@ -1,6 +1,6 @@
 <?php
 /**
- * Global core functions and parser settings for Git Updater Core.
+ * Plugin discovery and GitHub request helpers.
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -8,92 +8,107 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * CORE SCANNER: Retrieves all installed plugins containing a 'GitHub Plugin URI' header entry.
- * Indexes standard WordPress environment requirements dynamically.
+ * Discover installed plugins with a GitHub URI, keyed by their plugin file.
+ *
+ * @return array Plugin names, versions, repository URIs and update settings.
  */
 function gu_get_github_supported_plugins() {
     if ( ! function_exists( 'get_plugins' ) ) {
         require_once ABSPATH . 'wp-admin/includes/plugin.php';
     }
 
-    // Register our custom headers alongside native core requirements
-    $header_callback = function( $extra_headers ) {
-        $extra_headers[] = 'GitHub Plugin URI';
-        $extra_headers[] = 'GitHub Updater Source';
-        $extra_headers[] = 'GitHub Plugin Subdirectory';
-        return $extra_headers;
-    };
-    add_filter( 'extra_plugin_headers', $header_callback );
-
-    $all_plugins = get_plugins();
-    remove_filter( 'extra_plugin_headers', $header_callback );
-
     $github_plugins = array();
-
-    foreach ( $all_plugins as $plugin_file => $plugin_data ) {
-        if ( ! empty( $plugin_data['GitHub Plugin URI'] ) ) {
-            $github_plugins[ $plugin_file ] = array(
-                'name'         => isset( $plugin_data['Name'] ) ? $plugin_data['Name'] : '',
-                'version'      => isset( $plugin_data['Version'] ) ? $plugin_data['Version'] : '',
-                'uri'          => esc_url_raw( $plugin_data['GitHub Plugin URI'] ),
-                'source_type'  => ! empty( $plugin_data['GitHub Updater Source'] ) ? sanitize_text_field( $plugin_data['GitHub Updater Source'] ) : 'tags',
-                'subdirectory' => ! empty( $plugin_data['GitHub Plugin Subdirectory'] ) ? trim( sanitize_text_field( $plugin_data['GitHub Plugin Subdirectory'] ), '/' ) : '',
-                'requires'     => isset( $plugin_data['RequiresWP'] ) ? $plugin_data['RequiresWP'] : '',
-                'requires_php' => isset( $plugin_data['RequiresPHP'] ) ? $plugin_data['RequiresPHP'] : '',
-                // Dynamically extract the standard 'Tested up to' capability header from the plugin file
-                'tested'       => isset( $plugin_data['TestedWP'] ) ? $plugin_data['TestedWP'] : '',
-            );
+    foreach ( get_plugins() as $plugin_file => $plugin_data ) {
+        if ( empty( $plugin_data['GitHub Plugin URI'] ) ) {
+            continue;
         }
+
+        $github_plugins[ $plugin_file ] = array(
+            'name'         => $plugin_data['Name'] ?? '',
+            'version'      => $plugin_data['Version'] ?? '',
+            'uri'          => esc_url_raw( $plugin_data['GitHub Plugin URI'] ),
+            'source_type'  => ! empty( $plugin_data['GitHub Updater Source'] ) ? strtolower( sanitize_text_field( $plugin_data['GitHub Updater Source'] ) ) : 'tags',
+            'subdirectory' => ! empty( $plugin_data['GitHub Plugin Subdirectory'] ) ? trim( sanitize_text_field( $plugin_data['GitHub Plugin Subdirectory'] ), '/' ) : '',
+        );
     }
 
     return $github_plugins;
 }
 
 /**
- * HELPER: Extract organization/owner and repository name from a GitHub URL.
+ * Accept only HTTPS GitHub repository URLs and extract their owner and name.
+ *
+ * @param string $url Repository URL, optionally ending in .git.
+ * @return array|false Repository metadata, or false for an invalid URL.
  */
 function gu_parse_github_url( $url ) {
-    $url = rtrim( $url, '/' );
-    if ( str_ends_with( $url, '.git' ) ) {
-        $url = substr( $url, 0, -4 );
-    }
-
-    $path = parse_url( $url, PHP_URL_PATH );
-    if ( ! $path ) {
-        error_log( 'Git Updater Debug: Failed to parse URL path for ' . $url );
+    $parts = wp_parse_url( $url );
+    if ( ! is_array( $parts ) || strtolower( $parts['scheme'] ?? '' ) !== 'https'
+        || strtolower( $parts['host'] ?? '' ) !== 'github.com'
+        || isset( $parts['user'] ) || isset( $parts['pass'] ) || isset( $parts['port'] )
+        || isset( $parts['query'] ) || isset( $parts['fragment'] ) ) {
         return false;
     }
 
-    $parts = explode( '/', trim( $path, '/' ) );
-    
-    // CRITICAL FIX: Extract explicit string array indexes first, then sanitize individually
-    if ( count( $parts ) >= 2 ) {
-        return [
-            'org_name'  => sanitize_text_field( (string) $parts[0] ),
-            'repo_name' => sanitize_text_field( (string) $parts[1] )
-        ];
+    $path = trim( $parts['path'] ?? '', '/' );
+    if ( str_ends_with( $path, '.git' ) ) {
+        $path = substr( $path, 0, -4 );
     }
-    
-    error_log( 'Git Updater Debug: URL structure invalid for ' . $url );
+    if ( ! preg_match( '~^([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]+)$~D', $path, $matches )
+        || in_array( $matches[2], array( '.', '..' ), true ) ) {
+        return false;
+    }
+
+    return array( 'org_name' => $matches[1], 'repo_name' => $matches[2] );
+}
+
+/**
+ * Check repository ownership against the configured, case-insensitive allowlist.
+ *
+ * @param array $repo_meta Metadata returned by gu_parse_github_url().
+ * @return bool Whether updates from this owner are allowed.
+ */
+function gu_is_allowed_owner( $repo_meta ) {
+    $allowed = get_option( 'gu_allowed_orgs', array() );
+    if ( ! is_array( $allowed ) ) {
+        return false;
+    }
+    foreach ( $allowed as $owner ) {
+        if ( is_string( $owner ) && strcasecmp( $owner, $repo_meta['org_name'] ) === 0 ) {
+            return true;
+        }
+    }
     return false;
 }
 
 /**
- * HELPER: Construct GitHub API request parameters (Works natively without a token).
+ * Isolate cached metadata by plugin, repository and update source.
+ *
+ * @param string $plugin_slug Plugin file relative to the plugins directory.
+ * @param array  $plugin_info Discovered plugin settings.
+ * @return string WordPress transient key.
+ */
+function gu_release_cache_key( $plugin_slug, $plugin_info ) {
+    return 'gu_gh_v2_' . md5( $plugin_slug . '|' . $plugin_info['uri'] . '|' . $plugin_info['source_type'] );
+}
+
+/**
+ * Build authenticated GitHub API arguments without following redirects.
+ *
+ * @return array WordPress HTTP request arguments.
  */
 function gu_get_github_api_args() {
-    $args = [
-        'headers' => [ 'User-Agent' => 'WordPress/' . get_bloginfo( 'version' ) ],
-        'timeout' => 10
-    ];
-
+    $args = array(
+        'headers' => array(
+            'User-Agent' => 'WordPress/' . get_bloginfo( 'version' ),
+            'Accept'     => 'application/vnd.github+json',
+        ),
+        'timeout' => 10,
+        'redirection' => 0,
+    );
     $token = get_option( 'gu_github_api_token' );
-    if ( ! empty( $token ) ) {
-        $args['headers']['Authorization'] = 'token ' . trim( $token );
-        error_log( 'Git Updater Debug: Using stored GitHub API token for authentication.' );
-    } else {
-        error_log( 'Git Updater Debug: No API token found. Executing anonymous GitHub API request.' );
+    if ( is_string( $token ) && '' !== trim( $token ) ) {
+        $args['headers']['Authorization'] = 'Bearer ' . trim( $token );
     }
-
     return $args;
 }

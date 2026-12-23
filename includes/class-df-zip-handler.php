@@ -1,6 +1,6 @@
 <?php
 /**
- * Class to handle ZIP extraction and subdirectory shifting during updates.
+ * Select the plugin directory within GitHub update archives.
  */
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -10,74 +10,114 @@ if ( ! defined( 'ABSPATH' ) ) {
 add_filter( 'upgrader_source_selection', 'gu_upgrader_source_selection', 10, 4 );
 
 /**
- * ZIP UNPACKER CONTROLLER: Handles directory selection and shifting for custom release structures.
+ * Validate and select the installed plugin's directory in a GitHub archive.
+ *
+ * Only downloads marked by gu_download_github_package() are modified. The
+ * selected plugin's version must match the update and its requirements must
+ * be compatible with the current site.
+ *
+ * @param string|WP_Error $source        Extracted archive source or prior error.
+ * @param string          $remote_source WordPress's archive working directory.
+ * @param object          $upgrader      Current WordPress upgrader.
+ * @param array           $hook_extra    Upgrade context, including the plugin file.
+ * @return string|WP_Error Selected source directory or validation error.
  */
 function gu_upgrader_source_selection( $source, $remote_source, $upgrader, $hook_extra ) {
     global $wp_filesystem;
 
-    if ( empty( $hook_extra['plugin'] ) ) {
+    if ( is_wp_error( $source ) || ! is_object( $upgrader ) || empty( $hook_extra['plugin'] ) ) {
         return $source;
     }
-
-    $plugin_slug = $hook_extra['plugin'];
-    $github_supported_plugins = gu_get_github_supported_plugins();
-
-    if ( ! isset( $github_supported_plugins[ $plugin_slug ] ) ) {
+    $slug = $hook_extra['plugin'];
+    $id = spl_object_id( $upgrader );
+    if ( ! isset( $GLOBALS['gu_managed_downloads'][ $id ][ $slug ] ) ) {
         return $source;
     }
+    $expected_version = $GLOBALS['gu_managed_downloads'][ $id ][ $slug ];
+    unset( $GLOBALS['gu_managed_downloads'][ $id ][ $slug ] );
 
-    error_log( "Git Updater Debug: Installation/Upgrade folder manipulation started for [{$plugin_slug}]." );
-    error_log( "Git Updater Debug: Current temporary source path: {$source}" );
-
-    $plugin_info = $github_supported_plugins[ $plugin_slug ];
-    $wp_plugin_dirname = dirname( $plugin_slug );
-
-    if ( empty( $plugin_info['subdirectory'] ) ) {
-        $current_folder_name = basename( rtrim( $source, '/' ) );
-        error_log( "Git Updater Debug: No subdirectory defined. Current archive directory root name is: {$current_folder_name}" );
-        
-        if ( $current_folder_name !== $wp_plugin_dirname ) {
-            $new_destination = trailingslashit( $remote_source ) . $wp_plugin_dirname;
-            error_log( "Git Updater Debug: Renaming extraction directory path to: {$new_destination}" );
-            
-            if ( $wp_filesystem->exists( $new_destination ) ) {
-                $wp_filesystem->delete( $new_destination, true );
-            }
-            
-            if ( $wp_filesystem->move( $source, $new_destination ) ) {
-                return trailingslashit( $new_destination );
-            }
-        }
-        return $source;
+    $plugins = gu_get_github_supported_plugins();
+    if ( ! isset( $plugins[ $slug ] ) ) {
+        return new WP_Error( 'gu_missing_plugin', 'The plugin being updated could not be found.' );
     }
-
-    $corrected_source = trailingslashit( $source ) . $plugin_info['subdirectory'] . '/';
-    error_log( "Git Updater Debug: Subdirectory detected [{$plugin_info['subdirectory']}]. Target pointer path: {$corrected_source}" );
-
-    if ( $wp_filesystem->is_dir( $corrected_source ) ) {
-        $new_destination = trailingslashit( $remote_source ) . $wp_plugin_dirname;
-        error_log( "Git Updater Debug: Inner directory verified. Shifting files out to target location: {$new_destination}" );
-        
-        if ( $wp_filesystem->exists( $new_destination ) ) {
-            $wp_filesystem->delete( $new_destination, true );
-        }
-
-        if ( $wp_filesystem->move( $corrected_source, $new_destination ) ) {
-            error_log( "Git Updater Debug: Folder restructuring completed successfully." );
-            return trailingslashit( $new_destination );
-        }
-    } else {
-        error_log( "Git Updater Debug: Target subdirectory [{$plugin_info['subdirectory']}] not found inside archive. Attempting flat folder recovery fallback." );
-        $current_folder_name = basename( rtrim( $source, '/' ) );
-        
-        if ( $current_folder_name !== $wp_plugin_dirname ) {
-            $new_destination = trailingslashit( $remote_source ) . $wp_plugin_dirname;
-            if ( $wp_filesystem->move( $source, $new_destination ) ) {
-                error_log( "Git Updater Debug: Flat recovery fallback renaming successful: {$new_destination}" );
-                return trailingslashit( $new_destination );
+    $dirname = dirname( $slug );
+    if ( '.' === $dirname || ! preg_match( '/^[A-Za-z0-9._-]+$/D', $dirname ) || '..' === $dirname ) {
+        return new WP_Error( 'gu_invalid_plugin_path', 'GitHub updates require a plugin installed in its own directory.' );
+    }
+    $subdirectory = $plugins[ $slug ]['subdirectory'];
+    if ( '' !== $subdirectory ) {
+        foreach ( explode( '/', $subdirectory ) as $part ) {
+            if ( ! preg_match( '/^[A-Za-z0-9._-]+$/D', $part ) || '.' === $part || '..' === $part ) {
+                return new WP_Error( 'gu_invalid_subdirectory', 'The configured plugin subdirectory is invalid.' );
             }
         }
     }
 
-    return $source;
+    $source = trailingslashit( $source );
+    $destination = trailingslashit( $remote_source ) . $dirname;
+    $selected = $source . ( '' === $subdirectory ? '' : $subdirectory . '/' );
+    if ( ! $wp_filesystem->is_dir( $selected ) ) {
+        return new WP_Error( 'gu_missing_subdirectory', 'The configured plugin subdirectory was not found in the archive.' );
+    }
+    if ( ! $wp_filesystem->is_file( $selected . basename( $slug ) ) ) {
+        return new WP_Error( 'gu_missing_plugin_file', 'The archive does not contain the installed plugin file in the selected directory.' );
+    }
+    // Copy the header locally because the WordPress filesystem may be remote.
+    $contents = $wp_filesystem->get_contents( $selected . basename( $slug ) );
+    $header_file = wp_tempnam( 'gu-plugin-header.php' );
+    if ( false === $contents || ! $header_file ) {
+        if ( $header_file ) {
+            wp_delete_file( $header_file );
+        }
+        return new WP_Error( 'gu_plugin_header', 'Could not read the downloaded plugin header.' );
+    }
+    $written = file_put_contents( $header_file, substr( $contents, 0, 8192 ) );
+    if ( false === $written ) {
+        wp_delete_file( $header_file );
+        return new WP_Error( 'gu_plugin_header', 'Could not inspect the downloaded plugin header.' );
+    }
+    $headers = get_plugin_data( $header_file, false, false );
+    wp_delete_file( $header_file );
+    if ( empty( $headers['Name'] ) || ! isset( $headers['Version'] ) || '' === $headers['Version']
+        || 0 !== version_compare( $headers['Version'], $expected_version ) ) {
+        return new WP_Error( 'gu_plugin_header', 'The downloaded plugin name or version does not match the update.' );
+    }
+    if ( ! is_wp_version_compatible( $headers['RequiresWP'] ) || ! is_php_version_compatible( $headers['RequiresPHP'] ) ) {
+        return new WP_Error( 'gu_incompatible_plugin', 'The downloaded plugin requires a different WordPress or PHP version.' );
+    }
+
+    if ( untrailingslashit( $selected ) === untrailingslashit( $destination ) ) {
+        return trailingslashit( $destination );
+    }
+    // A flat archive needs a plugin directory inside the working directory.
+    if ( untrailingslashit( $source ) === untrailingslashit( $remote_source ) && '' === $subdirectory ) {
+        $files = $wp_filesystem->dirlist( $source, true );
+        if ( false === $files || $wp_filesystem->exists( $destination ) || ! $wp_filesystem->mkdir( $destination ) ) {
+            return new WP_Error( 'gu_move_failed', 'Could not prepare the extracted plugin directory.' );
+        }
+        foreach ( $files as $file ) {
+            if ( ! $wp_filesystem->move( $source . $file['name'], trailingslashit( $destination ) . $file['name'] ) ) {
+                return new WP_Error( 'gu_move_failed', 'Could not prepare the extracted plugin directory.' );
+            }
+        }
+        return trailingslashit( $destination );
+    }
+    if ( untrailingslashit( $source ) === untrailingslashit( $destination ) ) {
+        if ( '' === $subdirectory ) {
+            return $source;
+        }
+        // Move the archive aside before placing its nested directory at the same path.
+        $staging = trailingslashit( $remote_source ) . 'gu-staging-' . wp_unique_id();
+        if ( $wp_filesystem->exists( $staging ) || ! $wp_filesystem->move( $source, $staging ) ) {
+            return new WP_Error( 'gu_move_failed', 'Could not stage the extracted plugin directory.' );
+        }
+        $selected = trailingslashit( $staging ) . $subdirectory . '/';
+    } elseif ( $wp_filesystem->exists( $destination ) ) {
+        return new WP_Error( 'gu_destination_exists', 'The plugin archive contains a conflicting destination directory.' );
+    }
+
+    if ( ! $wp_filesystem->move( $selected, $destination ) ) {
+        return new WP_Error( 'gu_move_failed', 'Could not prepare the extracted plugin directory.' );
+    }
+    return trailingslashit( $destination );
 }
