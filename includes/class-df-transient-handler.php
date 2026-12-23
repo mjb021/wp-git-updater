@@ -51,7 +51,7 @@ function gu_get_release_data( $plugin_slug, $plugin_info ) {
     $best_version = false;
     for ( $page = 1; $page <= 50; $page++ ) {
         $url = $base . ( 'release' === $plugin_info['source_type'] ? '/releases/latest' : '/tags?per_page=100&page=' . $page );
-        $response = wp_safe_remote_get( $url, gu_get_github_api_args() );
+        $response = wp_safe_remote_get( $url, gu_get_github_api_args( $repo['org_name'] ) );
         if ( is_wp_error( $response ) ) {
             $result = new WP_Error( 'gu_github_request_failed', 'Could not contact the GitHub API.' );
             break;
@@ -288,7 +288,7 @@ function gu_download_github_package( $reply, $package, $upgrader, $hook_extra ) 
             return new WP_Error( 'gu_unsafe_redirect', 'GitHub returned an unsafe download URL.' );
         }
         // Never forward the API token to a redirect destination.
-        $args = 0 === $redirects ? gu_get_github_api_args() : array( 'headers' => array( 'User-Agent' => 'WordPress/' . get_bloginfo( 'version' ) ) );
+        $args = 0 === $redirects ? gu_get_github_api_args( $repo['org_name'] ) : array( 'headers' => array( 'User-Agent' => 'WordPress/' . get_bloginfo( 'version' ) ) );
         $args['headers']['Accept'] = 'application/octet-stream';
         $args['timeout'] = 300;
         $args['redirection'] = 0;

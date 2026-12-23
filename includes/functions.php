@@ -93,11 +93,12 @@ function gu_release_cache_key( $plugin_slug, $plugin_info ) {
 }
 
 /**
- * Build authenticated GitHub API arguments without following redirects.
+ * Build GitHub API arguments with the owner's token and redirects disabled.
  *
+ * @param string $owner GitHub repository owner.
  * @return array WordPress HTTP request arguments.
  */
-function gu_get_github_api_args() {
+function gu_get_github_api_args( $owner ) {
     $args = array(
         'headers' => array(
             'User-Agent' => 'WordPress/' . get_bloginfo( 'version' ),
@@ -106,7 +107,8 @@ function gu_get_github_api_args() {
         'timeout' => 10,
         'redirection' => 0,
     );
-    $token = get_option( 'gu_github_api_token' );
+    $tokens = get_option( 'gu_github_owner_tokens', array() );
+    $token = is_array( $tokens ) ? ( $tokens[ strtolower( $owner ) ] ?? '' ) : '';
     if ( is_string( $token ) && '' !== trim( $token ) ) {
         $args['headers']['Authorization'] = 'Bearer ' . trim( $token );
     }

@@ -15,8 +15,13 @@ class WP_Error {
 }
 
 $GLOBALS['filters'] = array();
-$GLOBALS['options'] = array( 'gu_allowed_orgs' => array( 'owner' ), 'gu_github_api_token' => 'test-token' );
+$GLOBALS['options'] = array(
+    'gu_allowed_orgs' => array( 'owner' ),
+    'gu_github_api_token' => 'legacy-token',
+    'gu_github_owner_tokens' => array( 'owner' => 'test-token' ),
+);
 $GLOBALS['transients'] = array();
+$GLOBALS['settings_errors'] = array();
 $GLOBALS['plugins'] = array(
     'plugin/plugin.php' => array(
         'Name' => 'Plugin',
@@ -30,6 +35,8 @@ $GLOBALS['responses'] = array();
 
 /** Record registered callbacks so tests can inspect their hook names. */
 function add_filter( $hook, $callback, ...$args ) { $GLOBALS['filters'][ $hook ][] = $callback; }
+/** Record administrative callbacks without loading WordPress. */
+function add_action( $hook, $callback, ...$args ) { add_filter( $hook, $callback, ...$args ); }
 /** Return the installed plugin fixtures. */
 function get_plugins() { return $GLOBALS['plugins']; }
 /** Leave fixture URLs unchanged; URL validation is exercised by the updater. */
@@ -42,6 +49,26 @@ function sanitize_text_field( $value ) { return trim( $value ); }
 function wp_parse_url( $url ) { return parse_url( $url ); }
 /** Read an option from the in-memory fixture store. */
 function get_option( $key, $default = false ) { return $GLOBALS['options'][ $key ] ?? $default; }
+/** Persist an option in memory, or simulate a failed write. */
+function update_option( $key, $value ) {
+    if ( ! empty( $GLOBALS['fail_option_write'] ) ) {
+        return false;
+    }
+    $GLOBALS['options'][ $key ] = $value;
+    return true;
+}
+/** Remove an option from the in-memory fixture store. */
+function delete_option( $key ) {
+    if ( ! array_key_exists( $key, $GLOBALS['options'] ) ) {
+        return false;
+    }
+    unset( $GLOBALS['options'][ $key ] );
+    return true;
+}
+/** Capture settings errors for assertions. */
+function add_settings_error( $setting, $code, $message ) { $GLOBALS['settings_errors'][] = $code; }
+/** Leave test POST data unchanged; fixtures contain no WordPress-added slashes. */
+function wp_unslash( $value ) { return $value; }
 /** Use a fixed WordPress version in request headers. */
 function get_bloginfo( $key ) { return '6.8'; }
 /** Read cached metadata without simulating expiration. */
@@ -96,6 +123,7 @@ function is_php_version_compatible( $version ) { return '' === $version || versi
 require dirname( __DIR__ ) . '/includes/functions.php';
 require dirname( __DIR__ ) . '/includes/class-df-transient-handler.php';
 require dirname( __DIR__ ) . '/includes/class-df-zip-handler.php';
+require dirname( __DIR__ ) . '/includes/admin-menu.php';
 
 /** Fail immediately with context when a regression assertion is false. */
 function check( $condition, $message ) {
@@ -149,6 +177,9 @@ class TestFilesystem {
 }
 
 check( ! isset( $GLOBALS['filters']['http_request_args'] ), 'Credentials must not be added to unrelated HTTP requests.' );
+check( isset( $GLOBALS['filters']['update_option_gu_github_owner_tokens'], $GLOBALS['filters']['add_option_gu_github_owner_tokens'] ), 'Token changes must invalidate cached metadata.' );
+check( ! isset( gu_get_github_api_args( 'unconfigured' )['headers']['Authorization'] ), 'The old shared token must not be used as a fallback.' );
+check( 'Bearer test-token' === gu_get_github_api_args( 'OWNER' )['headers']['Authorization'], 'Owner token lookup must ignore case.' );
 check( gu_parse_github_url( 'https://github.com/owner/repo.git' )['repo_name'] === 'repo', 'Valid repository rejected.' );
 foreach ( array( 'http://github.com/owner/repo', 'https://github.com.evil.example/owner/repo', 'https://evil.example/owner/repo', 'https://github.com/owner/repo/extra', 'https://github.com/owner/repo?x=1', 'https://user@github.com/owner/repo' ) as $url ) {
     check( false === gu_parse_github_url( $url ), 'Invalid repository accepted: ' . $url );
@@ -159,6 +190,7 @@ $GLOBALS['responses'][] = array( 'status' => 200, 'body' => '[{"name":"v1.2.0"},
 $release = gu_get_release_data( 'plugin/plugin.php', $info );
 check( 'v1.10.0' === $release->tag_name, 'Tag versions were not compared correctly.' );
 check( str_ends_with( $GLOBALS['requests'][0][0], '/tags?per_page=100&page=1' ), 'Tag source did not use the tags endpoint.' );
+check( 'Bearer test-token' === $GLOBALS['requests'][0][1]['headers']['Authorization'], 'Metadata used the wrong first-owner token.' );
 check( gu_get_release_data( 'plugin/plugin.php', $info ) === $release && 1 === count( $GLOBALS['requests'] ), 'Metadata was not cached.' );
 check( str_ends_with( gu_get_package_url( 'plugin/plugin.php', $info, $release ), '/zipball/v1.10.0' ), 'Incorrect tag archive URL.' );
 $tags = array_fill( 0, 100, array( 'name' => 'v1.0.0' ) );
@@ -256,5 +288,69 @@ $GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.ph
 $source = gu_upgrader_source_selection( '/tmp/extract/', '/tmp/extract/', $upgrader, $extra );
 check( '/tmp/extract/plugin/' === $source && $GLOBALS['wp_filesystem']->is_file( '/tmp/extract/plugin/plugin.php' )
     && $GLOBALS['wp_filesystem']->is_file( '/tmp/extract/plugin/includes/code.php' ), 'Flat archives must be placed in the plugin directory.' );
+
+// Owner credentials must be isolated during metadata requests and downloads.
+$GLOBALS['plugins']['other/other.php'] = array(
+    'Name' => 'Other Plugin',
+    'Version' => '1.0.0',
+    'GitHub Plugin URI' => 'https://github.com/Other-Owner/other-repo',
+    'GitHub Updater Source' => 'tags',
+);
+$GLOBALS['options']['gu_allowed_orgs'] = array( 'owner', 'other-owner' );
+$GLOBALS['options']['gu_github_owner_tokens']['other-owner'] = 'other-token';
+$other_info = gu_get_github_supported_plugins()['other/other.php'];
+$public_info = $other_info;
+$public_info['uri'] = 'https://github.com/unconfigured/public-repo';
+$GLOBALS['requests'] = array();
+$GLOBALS['responses'] = array( array( 'status' => 200, 'body' => '[{"name":"v2.0.0"}]' ) );
+gu_get_release_data( 'public/public.php', $public_info );
+check( ! isset( $GLOBALS['requests'][0][1]['headers']['Authorization'] ), 'An unconfigured owner must not receive the old shared token.' );
+$GLOBALS['requests'] = array();
+$GLOBALS['responses'] = array( array( 'status' => 200, 'body' => '[{"name":"v2.0.0"}]' ) );
+$other_release = gu_get_release_data( 'other/other.php', $other_info );
+check( 'Bearer other-token' === $GLOBALS['requests'][0][1]['headers']['Authorization'], 'Metadata used the wrong owner token.' );
+$other_package = gu_get_package_url( 'other/other.php', $other_info, $other_release );
+$GLOBALS['requests'] = array();
+$GLOBALS['responses'] = array(
+    array( 'status' => 302, 'headers' => array( 'location' => 'https://codeload.github.com/Other-Owner/other-repo/zip' ) ),
+    array( 'status' => 200, 'body' => 'other-archive' ),
+);
+$file = gu_download_github_package( false, $other_package, new stdClass(), array( 'plugin' => 'other/other.php' ) );
+check( is_string( $file ) && 'Bearer other-token' === $GLOBALS['requests'][0][1]['headers']['Authorization'], 'Download used the wrong owner token.' );
+check( ! isset( $GLOBALS['requests'][1][1]['headers']['Authorization'] ), 'Owner token was forwarded to a redirect.' );
+wp_delete_file( $file );
+
+// Saving blank fields keeps tokens, while removals and replacements are explicit.
+$_POST = array();
+$GLOBALS['options']['gu_github_owner_tokens']['retired-owner'] = 'retired-token';
+$saved = gu_sanitize_owner_tokens( array( 'owner' => '', 'other-owner' => 'replacement-token' ) );
+check( 'test-token' === $saved['owner'] && 'replacement-token' === $saved['other-owner']
+    && 'retired-token' === $saved['retired-owner'], 'Saving one token changed another owner.' );
+$GLOBALS['options']['gu_github_owner_tokens'] = $saved;
+$_POST['gu_remove_owner_tokens'] = array( 'owner' => '1' );
+$saved = gu_sanitize_owner_tokens( array( 'owner' => '', 'other-owner' => '' ) );
+check( ! isset( $saved['owner'] ) && 'replacement-token' === $saved['other-owner'], 'Explicit removal did not preserve other tokens.' );
+$_POST = array();
+$GLOBALS['options']['gu_github_owner_tokens'] = $saved;
+check( ! isset( gu_get_github_api_args( 'owner' )['headers']['Authorization'] ), 'Removing a token must leave the owner anonymous.' );
+
+$_POST['gu_remove_owner_tokens'] = array( 'other-owner' => '1' );
+$saved = gu_sanitize_owner_tokens( array( 'other-owner' => 'new-token' ) );
+check( 'replacement-token' === $saved['other-owner'] && in_array( 'gu_conflicting_token', $GLOBALS['settings_errors'], true ), 'Conflicting token changes must be rejected.' );
+$_POST = array();
+$saved = gu_sanitize_owner_tokens( array( 'other-owner' => 'invalid token' ) );
+check( 'replacement-token' === $saved['other-owner'] && in_array( 'gu_invalid_token', $GLOBALS['settings_errors'], true ), 'Invalid tokens must not replace stored credentials.' );
+$first_pass = gu_sanitize_owner_tokens( array( 'owner' => 'new-owner-token' ) );
+check( $first_pass === gu_sanitize_owner_tokens( $first_pass ), 'First-time token settings must survive repeated sanitization.' );
+
+// The old token is transferred only after a successful owner-specific save.
+$GLOBALS['options']['gu_github_api_token'] = 'legacy-token';
+check( is_wp_error( gu_git_updater_transfer_legacy_token( 'unknown-owner' ) ) && 'legacy-token' === $GLOBALS['options']['gu_github_api_token'], 'Migration must reject unknown owners.' );
+check( is_wp_error( gu_git_updater_transfer_legacy_token( 'other-owner' ) ) && 'legacy-token' === $GLOBALS['options']['gu_github_api_token'], 'Migration must not overwrite an existing owner token.' );
+$GLOBALS['fail_option_write'] = true;
+check( is_wp_error( gu_git_updater_transfer_legacy_token( 'owner' ) ) && 'legacy-token' === $GLOBALS['options']['gu_github_api_token'], 'A failed migration must retain the old token.' );
+unset( $GLOBALS['fail_option_write'] );
+check( true === gu_git_updater_transfer_legacy_token( 'OWNER' ), 'Legacy token migration failed.' );
+check( 'legacy-token' === $GLOBALS['options']['gu_github_owner_tokens']['owner'] && ! isset( $GLOBALS['options']['gu_github_api_token'] ), 'Migration did not move the old token to its owner.' );
 
 echo "All regression checks passed.\n";

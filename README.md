@@ -13,12 +13,23 @@ Select the repository owners whose plugins may receive updates and save. This
 existing owner-level setting applies to every detected repository under that
 owner; it is not a per-repository approval mechanism.
 
-For private repositories, supply a GitHub personal access token with read-only
-contents access limited to the required repositories. The token is stored in
-the WordPress options database, so protect database access and backups. It is
-sent to `api.github.com` for GitHub API requests and package downloads, not to
-download redirect destinations. Rotate any token that may have been exposed by
-an earlier version.
+For private repositories, configure one GitHub personal access token per owner
+under **GitHub Tokens (PATs)**. Give each token read-only contents access to
+that owner's required repositories. An owner without a token is accessed
+anonymously; tokens are never borrowed from another owner. Leave a token field
+blank to keep its existing value, or select **Remove token** to delete it.
+Tokens for previously detected owners remain available for removal even if
+their plugins are no longer installed.
+
+After upgrading from a version with a shared token, that token is inactive.
+Use the settings-page notice to assign it to one detected owner without
+re-entering it, or delete it. Assigning it does not overwrite an existing
+owner token. Configure separate tokens for any other private owners.
+
+Tokens are stored in the WordPress options database, so protect database access
+and backups. They are sent to `api.github.com` for that owner's API requests
+and package downloads, not to download redirect destinations. Rotate any
+token that may have been exposed by an earlier version.
 
 **Refresh Updates** clears the GitHub metadata cache and WordPress's update
 transient. WordPress checks again on its next update request. Errors from the
