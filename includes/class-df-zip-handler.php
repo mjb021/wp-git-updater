@@ -56,6 +56,18 @@ function gu_upgrader_source_selection( $source, $remote_source, $upgrader, $hook
     $source = trailingslashit( $source );
     $destination = trailingslashit( $remote_source ) . $dirname;
     $selected = $source . ( '' === $subdirectory ? '' : $subdirectory . '/' );
+    $archive_root = basename( untrailingslashit( $source ) );
+    if ( '' !== $subdirectory && ! $wp_filesystem->is_dir( $selected )
+        && untrailingslashit( dirname( untrailingslashit( $source ) ) ) === untrailingslashit( $remote_source )
+        && ( $subdirectory === $archive_root || str_starts_with( $subdirectory, $archive_root . '/' ) ) ) {
+        $archive_entries = $wp_filesystem->dirlist( $remote_source, true );
+        if ( is_array( $archive_entries ) && 1 === count( $archive_entries )
+            && $archive_root === reset( $archive_entries )['name'] ) {
+            // WordPress already selected the archive's single top-level directory.
+            $subdirectory = ltrim( substr( $subdirectory, strlen( $archive_root ) ), '/' );
+            $selected = $source . ( '' === $subdirectory ? '' : $subdirectory . '/' );
+        }
+    }
     if ( ! $wp_filesystem->is_dir( $selected ) ) {
         return new WP_Error( 'gu_missing_subdirectory', 'The configured plugin subdirectory was not found in the archive.' );
     }

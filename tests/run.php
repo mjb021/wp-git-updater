@@ -5,11 +5,14 @@
 define( 'ABSPATH', __DIR__ . '/' );
 define( 'HOUR_IN_SECONDS', 3600 );
 
-/** Retain error messages for assertions without loading WordPress. */
+/** Retain error codes and messages for assertions without loading WordPress. */
 class WP_Error {
+    private $code;
     private $message;
-    /** Store the message; these tests do not inspect the error code. */
-    public function __construct( $code, $message ) { $this->message = $message; }
+    /** Store the error code and message. */
+    public function __construct( $code, $message ) { $this->code = $code; $this->message = $message; }
+    /** Return the error code exposed by the WordPress error interface. */
+    public function get_error_code() { return $this->code; }
     /** Return the message exposed by the WordPress error interface. */
     public function get_error_message() { return $this->message; }
 }
@@ -265,6 +268,66 @@ $GLOBALS['wp_filesystem'] = new TestFilesystem( array(
 $GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '1.10.0';
 $source = gu_upgrader_source_selection( '/tmp/extract/plugin/', '/tmp/extract/', $upgrader, $extra );
 check( '/tmp/extract/plugin/' === $source && $GLOBALS['wp_filesystem']->is_file( '/tmp/extract/plugin/plugin.php' ), 'Subdirectory was not safely moved when source matched destination.' );
+
+// WordPress has already unwrapped a single archive directory named in the header.
+$GLOBALS['plugins']['plugin/plugin.php']['GitHub Plugin Subdirectory'] = 'plugin/';
+$GLOBALS['wp_filesystem'] = new TestFilesystem( array(
+    '/tmp/extract/plugin' => 'dir',
+    '/tmp/extract/plugin/plugin.php' => 'file',
+) );
+$GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '1.10.0';
+check( '/tmp/extract/plugin/' === gu_upgrader_source_selection( '/tmp/extract/plugin/', '/tmp/extract/', $upgrader, $extra ), 'An already-unwrapped archive root was not selected.' );
+$GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '9.0.0';
+$error = gu_upgrader_source_selection( '/tmp/extract/plugin/', '/tmp/extract/', $upgrader, $extra );
+check( is_wp_error( $error ) && 'gu_plugin_header' === $error->get_error_code(), 'An unwrapped archive must still match the expected version.' );
+$GLOBALS['wp_filesystem']->contents = "<?php\n/*\n * Plugin Name: Plugin\n * Version: 1.10.0\n * Requires at least: 99.0\n */";
+$GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '1.10.0';
+$error = gu_upgrader_source_selection( '/tmp/extract/plugin/', '/tmp/extract/', $upgrader, $extra );
+check( is_wp_error( $error ) && 'gu_incompatible_plugin' === $error->get_error_code(), 'An unwrapped archive must still meet compatibility requirements.' );
+unset( $GLOBALS['wp_filesystem']->paths['/tmp/extract/plugin/plugin.php'] );
+$GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '1.10.0';
+$error = gu_upgrader_source_selection( '/tmp/extract/plugin/', '/tmp/extract/', $upgrader, $extra );
+check( is_wp_error( $error ) && 'gu_missing_plugin_file' === $error->get_error_code(), 'An unwrapped archive must still contain the installed plugin file.' );
+
+$GLOBALS['wp_filesystem'] = new TestFilesystem( array(
+    '/tmp/extract/archive' => 'dir',
+    '/tmp/extract/archive/nested' => 'dir',
+    '/tmp/extract/archive/nested/plugin.php' => 'file',
+) );
+$GLOBALS['plugins']['plugin/plugin.php']['GitHub Plugin Subdirectory'] = 'archive/missing';
+$GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '1.10.0';
+$error = gu_upgrader_source_selection( '/tmp/extract/archive/', '/tmp/extract/', $upgrader, $extra );
+check( is_wp_error( $error ) && 'gu_missing_subdirectory' === $error->get_error_code(), 'A missing nested path must fail even when the archive root matches.' );
+$GLOBALS['plugins']['plugin/plugin.php']['GitHub Plugin Subdirectory'] = 'archive/nested';
+$GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '1.10.0';
+$source = gu_upgrader_source_selection( '/tmp/extract/archive/', '/tmp/extract/', $upgrader, $extra );
+check( '/tmp/extract/plugin/' === $source && $GLOBALS['wp_filesystem']->is_file( '/tmp/extract/plugin/plugin.php' ), 'Nested paths including an unwrapped root must resolve correctly.' );
+
+$GLOBALS['wp_filesystem'] = new TestFilesystem( array(
+    '/tmp/extract/archive' => 'dir',
+    '/tmp/extract/archive/nested' => 'dir',
+    '/tmp/extract/archive/nested/plugin.php' => 'file',
+    '/tmp/extract/archive/archive' => 'dir',
+    '/tmp/extract/archive/archive/nested' => 'dir',
+    '/tmp/extract/archive/archive/nested/plugin.php' => 'file',
+) );
+$GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '1.10.0';
+$source = gu_upgrader_source_selection( '/tmp/extract/archive/', '/tmp/extract/', $upgrader, $extra );
+check( '/tmp/extract/plugin/' === $source && $GLOBALS['wp_filesystem']->is_file( '/tmp/extract/plugin/plugin.php' )
+    && $GLOBALS['wp_filesystem']->is_file( '/tmp/extract/archive/nested/plugin.php' ), 'An existing configured subdirectory must take precedence over the unwrapped-root fallback.' );
+
+$GLOBALS['plugins']['plugin/plugin.php']['GitHub Plugin Subdirectory'] = 'plugin';
+$GLOBALS['wp_filesystem'] = new TestFilesystem( array(
+    '/tmp/extract/plugin' => 'dir',
+    '/tmp/extract/plugin/plugin.php' => 'file',
+    '/tmp/extract/other' => 'dir',
+) );
+$GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '1.10.0';
+$error = gu_upgrader_source_selection( '/tmp/extract/plugin/', '/tmp/extract/', $upgrader, $extra );
+check( is_wp_error( $error ) && 'gu_missing_subdirectory' === $error->get_error_code(), 'An ambiguous archive must not use the unwrapped-root fallback.' );
+$GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '1.10.0';
+$error = gu_upgrader_source_selection( '/tmp/extract/plugin/', '/tmp/extract/plugin/', $upgrader, $extra );
+check( is_wp_error( $error ) && 'gu_missing_subdirectory' === $error->get_error_code(), 'A working directory must not be mistaken for an unwrapped archive root.' );
 
 $GLOBALS['plugins']['plugin/plugin.php']['GitHub Plugin Subdirectory'] = '../outside';
 $GLOBALS['gu_managed_downloads'][ spl_object_id( $upgrader ) ]['plugin/plugin.php'] = '1.10.0';

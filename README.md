@@ -60,9 +60,10 @@ Add a header to each plugin's main file:
 - `GitHub Plugin Subdirectory` optionally selects a relative directory inside
   the downloaded archive. It must exist in the actual archive selected above,
   contain the installed plugin's main filename, and not contain `.` or `..`
-  path segments. Plugins must be installed in their own directory. The downloaded
-  main file must declare the same version as the tag and compatible WordPress
-  and PHP requirements.
+  path segments. If WordPress unwraps a single top-level directory, the path
+  may include that directory's name. Plugins must be installed in their own
+  directory. The downloaded main file must declare the same version as the tag
+  and compatible WordPress and PHP requirements.
 
 Versions must begin with a number, optionally prefixed by `v`; comparisons use
 PHP's `version_compare`. GitHub metadata is cached for 12 hours, or one hour
